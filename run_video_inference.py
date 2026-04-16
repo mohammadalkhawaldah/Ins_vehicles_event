@@ -42,9 +42,12 @@ class IncidentTracker:
         self.event_printed = False
         self.empty_streak = 0
         self.candidate_started_at: str | None = None
-        self.candidate_frame_index: int | None = None
+        self.candidate_first_frame_index: int | None = None
+        self.candidate_confirmed_frame_index: int | None = None
         self.candidate_waste_types: set[str] = set()
         self.candidate_confidence_by_type: dict[str, float] = {}
+        self.confirmed_waste_types: set[str] = set()
+        self.pending_class_history: dict[str, deque[bool]] = {}
 
     def reset_for_source(self, source: str) -> None:
         self.current_source = source
@@ -53,9 +56,12 @@ class IncidentTracker:
         self.event_printed = False
         self.empty_streak = 0
         self.candidate_started_at = None
-        self.candidate_frame_index = None
+        self.candidate_first_frame_index = None
+        self.candidate_confirmed_frame_index = None
         self.candidate_waste_types.clear()
         self.candidate_confidence_by_type.clear()
+        self.confirmed_waste_types.clear()
+        self.pending_class_history.clear()
 
     def _build_event(
         self,
@@ -68,14 +74,15 @@ class IncidentTracker:
             "event_kind": event_kind,
             "timestamp": event_timestamp or self.candidate_started_at,
             "location_gps": FAKE_GPS,
-            "waste_type": sorted(self.candidate_waste_types),
+            "waste_type": sorted(self.confirmed_waste_types or self.candidate_waste_types),
             "class_confidence": {
                 label: round(self.candidate_confidence_by_type[label], 3)
-                for label in sorted(self.candidate_waste_types)
+                for label in sorted(self.confirmed_waste_types or self.candidate_waste_types)
             },
             "violation": True,
             "source": source,
-            "frame_index": event_frame_index or self.candidate_frame_index,
+            "first_frame_index": self.candidate_first_frame_index,
+            "confirmed_frame_index": event_frame_index or self.candidate_confirmed_frame_index,
         }
 
     def update(
@@ -96,32 +103,55 @@ class IncidentTracker:
             self.empty_streak = 0
             if self.candidate_started_at is None:
                 self.candidate_started_at = datetime.now(timezone.utc).isoformat()
-                self.candidate_frame_index = frame_index
-            new_types = set(waste_types) - self.candidate_waste_types
+                self.candidate_first_frame_index = frame_index
             self.candidate_waste_types.update(waste_types)
             for label, confidence in confidence_by_type.items():
                 previous = self.candidate_confidence_by_type.get(label, 0.0)
                 self.candidate_confidence_by_type[label] = max(previous, confidence)
-            if self.event_active and new_types:
+        else:
+            self.empty_streak += 1
+
+        if self.event_active:
+            newly_confirmed = []
+            seen_labels = set(waste_types)
+            for label in list(self.pending_class_history):
+                self.pending_class_history[label].append(label in seen_labels)
+                if sum(self.pending_class_history[label]) >= self.confirm_frames:
+                    newly_confirmed.append(label)
+                    del self.pending_class_history[label]
+                elif len(self.pending_class_history[label]) == self.confirm_window and not any(self.pending_class_history[label]):
+                    del self.pending_class_history[label]
+
+            for label in seen_labels - self.confirmed_waste_types:
+                if label not in self.pending_class_history:
+                    history = deque(maxlen=self.confirm_window)
+                    history.append(True)
+                    self.pending_class_history[label] = history
+                    if self.confirm_frames == 1:
+                        newly_confirmed.append(label)
+                        del self.pending_class_history[label]
+
+            if newly_confirmed:
+                self.confirmed_waste_types.update(newly_confirmed)
                 return self._build_event(
                     source,
                     "update",
                     event_timestamp=datetime.now(timezone.utc).isoformat(),
                     event_frame_index=frame_index,
                 )
-        else:
-            self.empty_streak += 1
 
-        if self.event_active:
             if self.empty_streak >= self.clear_frames:
                 self.history.clear()
                 self.event_active = False
                 self.event_printed = False
                 self.empty_streak = 0
                 self.candidate_started_at = None
-                self.candidate_frame_index = None
+                self.candidate_first_frame_index = None
+                self.candidate_confirmed_frame_index = None
                 self.candidate_waste_types.clear()
                 self.candidate_confidence_by_type.clear()
+                self.confirmed_waste_types.clear()
+                self.pending_class_history.clear()
             return None
 
         if (
@@ -131,6 +161,9 @@ class IncidentTracker:
         ):
             self.event_active = True
             self.event_printed = True
+            self.candidate_confirmed_frame_index = frame_index
+            self.confirmed_waste_types = set(self.candidate_waste_types)
+            self.pending_class_history.clear()
             return self._build_event(source, "start")
 
         if not detected and self.empty_streak >= self.clear_frames:
@@ -138,9 +171,12 @@ class IncidentTracker:
             self.event_printed = False
             self.empty_streak = 0
             self.candidate_started_at = None
-            self.candidate_frame_index = None
+            self.candidate_first_frame_index = None
+            self.candidate_confirmed_frame_index = None
             self.candidate_waste_types.clear()
             self.candidate_confidence_by_type.clear()
+            self.confirmed_waste_types.clear()
+            self.pending_class_history.clear()
 
         return None
 
@@ -159,15 +195,23 @@ def print_event(event: dict, title: str = "VIOLATION EVENT") -> None:
         f"GPS       : {event['location_gps']}",
         f"Waste Type: {waste_text}",
         f"Violation : {event['violation']}",
-        f"Frame     : {event['frame_index']}",
+        f"First Frame     : {event['first_frame_index']}",
+        f"Confirmed Frame : {event['confirmed_frame_index']}",
         "=" * 78,
         "",
     ]
     print(f"{BOLD}" + "\n".join(lines) + f"{RESET}")
 
 
-def show_preview(result, window_name: str, display_scale: float) -> bool:
-    frame = result.plot()
+def show_preview(
+    result,
+    window_name: str,
+    display_scale: float,
+    show_labels: bool,
+    show_conf: bool,
+    line_width: int,
+) -> bool:
+    frame = result.plot(labels=show_labels, conf=show_conf, line_width=line_width)
     if display_scale != 1.0:
         width = max(1, int(frame.shape[1] * display_scale))
         height = max(1, int(frame.shape[0] * display_scale))
@@ -256,7 +300,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--show-conf",
         action="store_true",
-        default=True,
+        default=False,
         help="Draw confidence scores on saved frames.",
     )
     parser.add_argument(
@@ -302,13 +346,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--confirm-frames",
         type=int,
-        default=3,
+        default=30,
         help="Minimum detection-positive processed frames needed to confirm an event.",
     )
     parser.add_argument(
         "--confirm-window",
         type=int,
-        default=5,
+        default=40,
         help="Rolling processed-frame window used to confirm an event.",
     )
     parser.add_argument(
@@ -392,7 +436,14 @@ def main() -> None:
         if event is not None:
             title = "VIOLATION EVENT" if event["event_kind"] == "start" else "VIOLATION EVENT UPDATE"
             print_event(event, title=title)
-        if args.show and not show_preview(result, window_name, args.display_scale):
+        if args.show and not show_preview(
+            result,
+            window_name,
+            args.display_scale,
+            args.show_labels,
+            args.show_conf,
+            args.line_width,
+        ):
             break
 
     if processed and args.save:
