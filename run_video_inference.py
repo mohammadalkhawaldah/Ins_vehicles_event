@@ -6,6 +6,7 @@ from contextlib import redirect_stdout
 from datetime import datetime, timezone
 from pathlib import Path
 import io
+from typing import Any
 
 import cv2
 import torch
@@ -192,6 +193,7 @@ def print_event(event: dict, title: str = "VIOLATION EVENT") -> None:
         "=" * 78,
         title,
         f"Timestamp : {event['timestamp']}",
+        f"Camera ID : {event.get('camera_id', 'camera_0')}",
         f"GPS       : {event['location_gps']}",
         f"Waste Type: {waste_text}",
         f"Violation : {event['violation']}",
@@ -223,14 +225,79 @@ def show_preview(
     return key not in {27, ord("q")}
 
 
+def show_frame_preview(
+    frame,
+    window_name: str,
+    display_scale: float,
+) -> bool:
+    if display_scale != 1.0:
+        width = max(1, int(frame.shape[1] * display_scale))
+        height = max(1, int(frame.shape[0] * display_scale))
+        frame = cv2.resize(frame, (width, height), interpolation=cv2.INTER_AREA)
+
+    cv2.namedWindow(window_name, cv2.WINDOW_NORMAL)
+    cv2.imshow(window_name, frame)
+    key = cv2.waitKey(1) & 0xFF
+    return key not in {27, ord("q")}
+
+
+def process_detection_result(
+    *,
+    tracker: IncidentTracker,
+    result: Any,
+    frame_index: int,
+    camera_id: str,
+) -> dict | None:
+    waste_types = []
+    confidence_by_type: dict[str, float] = {}
+    if len(result.boxes) > 0:
+        for cls, conf in zip(result.boxes.cls.tolist(), result.boxes.conf.tolist()):
+            label = result.names[int(cls)]
+            waste_types.append(label)
+            confidence_by_type[label] = max(confidence_by_type.get(label, 0.0), float(conf))
+        waste_types = sorted(set(waste_types))
+
+    event = tracker.update(
+        source=str(result.path),
+        frame_index=frame_index,
+        waste_types=waste_types,
+        confidence_by_type=confidence_by_type,
+    )
+    if event is not None:
+        event["camera_id"] = camera_id
+    return event
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Run YOLO video inference for inspection vehicle footage."
     )
     parser.add_argument(
         "--source",
-        required=True,
         help="Path to a video file, image, folder, camera index, or stream URL.",
+    )
+    parser.add_argument(
+        "--source0",
+        help="Primary camera/video source for dual-camera mode.",
+    )
+    parser.add_argument(
+        "--source1",
+        help="Secondary camera/video source for dual-camera mode.",
+    )
+    parser.add_argument(
+        "--camera-id",
+        default="camera_0",
+        help="Camera identifier used in events for single-source mode.",
+    )
+    parser.add_argument(
+        "--camera-id0",
+        default="camera_0",
+        help="Camera identifier for source0 in dual-camera mode.",
+    )
+    parser.add_argument(
+        "--camera-id1",
+        default="camera_1",
+        help="Camera identifier for source1 in dual-camera mode.",
     )
     parser.add_argument(
         "--model",
@@ -391,6 +458,83 @@ def main() -> None:
         confirm_window=args.confirm_window,
         clear_frames=args.clear_frames,
     )
+    dual_mode = bool(args.source0 and args.source1)
+
+    if dual_mode:
+        if args.save or args.save_txt or args.save_conf:
+            raise ValueError("Dual-camera mode currently does not support save, save-txt, or save-conf.")
+
+        captures = [
+            (args.camera_id0, args.source0, cv2.VideoCapture(args.source0), IncidentTracker(args.confirm_frames, args.confirm_window, args.clear_frames), 0),
+            (args.camera_id1, args.source1, cv2.VideoCapture(args.source1), IncidentTracker(args.confirm_frames, args.confirm_window, args.clear_frames), 0),
+        ]
+        try:
+            for camera_id, source_name, capture, _, _ in captures:
+                if not capture.isOpened():
+                    raise ValueError(f"Unable to open source for {camera_id}: {source_name}")
+
+            frame_counters = {args.camera_id0: 0, args.camera_id1: 0}
+            running = True
+            while running:
+                batch_frames = []
+                batch_meta = []
+                for idx, (camera_id, source_name, capture, camera_tracker, _) in enumerate(captures):
+                    for _ in range(max(1, args.vid_stride)):
+                        ok, frame = capture.read()
+                        if not ok:
+                            running = False
+                            break
+                    if not running:
+                        break
+
+                    frame_counters[camera_id] += 1
+                    batch_frames.append(frame)
+                    batch_meta.append((camera_id, source_name, camera_tracker, frame_counters[camera_id]))
+
+                if not running or not batch_frames:
+                    break
+
+                results = model.predict(
+                    source=batch_frames,
+                    imgsz=args.imgsz,
+                    conf=args.conf,
+                    iou=args.iou,
+                    device=args.device,
+                    show=False,
+                    stream=False,
+                    verbose=False,
+                    max_det=args.max_det,
+                )
+
+                for result, (camera_id, source_name, camera_tracker, frame_index) in zip(results, batch_meta):
+                    result.path = source_name
+                    event = process_detection_result(
+                        tracker=camera_tracker,
+                        result=result,
+                        frame_index=frame_index,
+                        camera_id=camera_id,
+                    )
+                    if event is not None:
+                        title = "VIOLATION EVENT" if event["event_kind"] == "start" else "VIOLATION EVENT UPDATE"
+                        print_event(event, title=f"{title} [{camera_id}]")
+
+                    if args.show:
+                        plotted = result.plot(labels=args.show_labels, conf=args.show_conf, line_width=args.line_width)
+                        if not show_frame_preview(plotted, f"Inspection Vehicles Detection - {camera_id}", args.display_scale):
+                            running = False
+                            break
+                if not running:
+                    break
+        finally:
+            for _, _, capture, _, _ in captures:
+                capture.release()
+            if args.show:
+                cv2.destroyAllWindows()
+        return
+
+    if not args.source:
+        raise ValueError("Provide --source for single-camera mode, or --source0 and --source1 for dual-camera mode.")
+
     results = model.predict(
         source=args.source,
         imgsz=args.imgsz,
@@ -418,24 +562,15 @@ def main() -> None:
     window_name = "Inspection Vehicles Detection"
     for result in results:
         processed += 1
-        waste_types = []
-        confidence_by_type: dict[str, float] = {}
-        if len(result.boxes) > 0:
-            for cls, conf in zip(result.boxes.cls.tolist(), result.boxes.conf.tolist()):
-                label = result.names[int(cls)]
-                waste_types.append(label)
-                confidence_by_type[label] = max(confidence_by_type.get(label, 0.0), float(conf))
-            waste_types = sorted(set(waste_types))
-
-        event = tracker.update(
-            source=str(result.path),
+        event = process_detection_result(
+            tracker=tracker,
+            result=result,
             frame_index=processed,
-            waste_types=waste_types,
-            confidence_by_type=confidence_by_type,
+            camera_id=args.camera_id,
         )
         if event is not None:
             title = "VIOLATION EVENT" if event["event_kind"] == "start" else "VIOLATION EVENT UPDATE"
-            print_event(event, title=title)
+            print_event(event, title=f"{title} [{args.camera_id}]")
         if args.show and not show_preview(
             result,
             window_name,
